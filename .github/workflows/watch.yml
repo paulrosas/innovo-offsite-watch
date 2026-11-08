@@ -1,0 +1,75 @@
+name: offsite-central-watch
+
+# X-OFFSITE: an OUTSIDE-the-building check on central.innovoauto.com. Everything Innovo
+# hosts (Central, Mattermost, OpenObserve) runs on one Proxmox host at the office, and
+# crm-probe-watchdog runs on the Mac in the same room/power — so neither can report the
+# whole building losing power or WAN. This runs on GitHub's servers (off-site) and texts
+# Paul via Quo/OpenPhone (also off-site) when central.innovoauto.com can't be reached.
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'    # every ~10 min (GitHub may delay scheduled runs under load)
+  workflow_dispatch: {}        # manual run (for testing)
+
+permissions:
+  contents: write              # for the monthly keep-alive commit only
+
+concurrency:
+  group: watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check central.innovoauto.com from outside
+        id: check
+        run: |
+          up=0
+          for i in 1 2 3; do
+            http=$(curl -sS -o /dev/null -m 20 -w '%{http_code}' https://central.innovoauto.com/ || echo 000)
+            echo "attempt $i -> HTTP $http"
+            # 2xx/3xx/4xx all prove the stack answered; only a timeout/000 or 5xx is "down".
+            if [ "$http" -ge 200 ] && [ "$http" -lt 500 ]; then up=1; break; fi
+            sleep 20
+          done
+          echo "up=$up" >> "$GITHUB_OUTPUT"
+          echo "hour=$(date -u +%Y%m%d%H)" >> "$GITHUB_OUTPUT"
+          [ "$up" = 1 ] && echo "central is UP" || echo "central is DOWN after 3 tries"
+
+      # De-dupe: one alert per clock-hour during a sustained outage (plus always the first).
+      - name: Hourly de-dupe
+        if: steps.check.outputs.up == '0'
+        id: dedupe
+        uses: actions/cache@v4
+        with:
+          path: alerted.flag
+          key: alerted-${{ steps.check.outputs.hour }}
+
+      - name: Text Paul via Quo/OpenPhone (off-site)
+        if: steps.check.outputs.up == '0' && steps.dedupe.outputs.cache-hit != 'true'
+        env:
+          QUO_API_KEY: ${{ secrets.QUO_API_KEY }}
+        run: |
+          now=$(date -u +'%H:%M UTC')
+          curl -sS -X POST https://api.openphone.com/v1/messages \
+            -H "Authorization: $QUO_API_KEY" -H "Content-Type: application/json" \
+            --data "{\"from\":\"PNBGhzvmeu\",\"to\":[\"+14153287257\"],\"content\":\"INNOVO ALERT: central.innovoauto.com is DOWN from outside (3 external checks failed, ${now}). The office stack (Central/Mattermost/DB) may be offline — power or WAN. This is the off-site watcher.\"}"
+          touch alerted.flag
+          echo "alert sent"
+
+  # Keep the repo active so GitHub never disables the scheduled workflow for 60-day inactivity.
+  keepalive:
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'schedule' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Monthly heartbeat commit (1st of month only)
+        run: |
+          if [ "$(date -u +%d)" != "01" ]; then echo "not the 1st; skip"; exit 0; fi
+          date -u +'%Y-%m-%dT%H:%M:%SZ' > HEARTBEAT
+          git config user.name "offsite-watch"
+          git config user.email "offsite-watch@users.noreply.github.com"
+          git add HEARTBEAT
+          git commit -m "keepalive: monthly heartbeat (defeats the 60-day scheduled-workflow disable)" || exit 0
+          git push
